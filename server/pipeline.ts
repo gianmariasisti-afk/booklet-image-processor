@@ -76,29 +76,16 @@ export function resumeInterruptedUploads(): number {
   return ids.length;
 }
 
-async function processRegion(
-  uploadId: number,
-  userId: number,
-  page: PreparedImage,
-  pageText: string,
-  region: DetectedRegion,
-  index: number
-): Promise<boolean> {
-  try {
-    return await cropAndDescribe(uploadId, userId, page, pageText, region, index);
-  } finally {
-    incrementImagesProcessed(uploadId);
-  }
-}
+type StoredCrop = { croppedImageId: number; crop: Buffer; region: DetectedRegion; index: number };
 
-async function cropAndDescribe(
+/** Crops and stores one region. Runs in reading order so crop ids follow the page layout. */
+async function cropRegion(
   uploadId: number,
   userId: number,
   page: PreparedImage,
-  pageText: string,
   region: DetectedRegion,
   index: number
-): Promise<boolean> {
+): Promise<StoredCrop> {
   const crop = await cropImageRegion(page.original, page.originalWidth, page.originalHeight, region);
   const stored = await storagePut(`${userId}/crops/${uploadId}`, `${index + 1}-${region.type}.jpg`, crop);
   const croppedImageId = createCroppedImage({
@@ -109,24 +96,29 @@ async function cropAndDescribe(
     regionCoordinates: { x: region.x, y: region.y, width: region.width, height: region.height },
     imageType: region.type,
   });
+  return { croppedImageId, crop, region, index };
+}
 
+async function describeCrop(uploadId: number, page: PreparedImage, pageText: string, item: StoredCrop): Promise<boolean> {
   try {
-    const result = await describeRegion(page, pageText, crop, region);
+    const result = await describeRegion(page, pageText, item.crop, item.region);
     createDescription({
-      croppedImageId,
+      croppedImageId: item.croppedImageId,
       uploadId,
       description: result.description,
-      contextSummary: region.caption || null,
+      contextSummary: item.region.caption || null,
       generationModel: result.model,
       generationTokens: result.tokens,
     });
-    updateCroppedImageStatus(croppedImageId, "described");
+    updateCroppedImageStatus(item.croppedImageId, "described");
     return true;
   } catch (error) {
     // Keep the crop: it is still useful without a description.
-    console.error(`[Processing] Describing region ${index + 1} of upload ${uploadId} failed:`, error);
-    updateCroppedImageStatus(croppedImageId, "failed");
+    console.error(`[Processing] Describing region ${item.index + 1} of upload ${uploadId} failed:`, error);
+    updateCroppedImageStatus(item.croppedImageId, "failed");
     return false;
+  } finally {
+    incrementImagesProcessed(uploadId);
   }
 }
 
@@ -152,17 +144,24 @@ export async function processUpload(uploadId: number): Promise<void> {
       totalImagesDetected: analysis.regions.length,
     });
 
-    const regionLimiter = createLimiter(ENV.maxConcurrentRegions);
-    const results = await Promise.allSettled(
-      analysis.regions.map((region, index) =>
-        regionLimiter(() => processRegion(uploadId, upload.userId, page, analysis.pageText, region, index))
-      )
-    );
-    const described = results.filter((r) => r.status === "fulfilled" && r.value).length;
-    const failed = results.length - described;
-    for (const r of results) {
-      if (r.status === "rejected") console.error(`[Processing] Region failed in upload ${uploadId}:`, r.reason);
+    // Crop sequentially (fast, local) to keep reading order, then describe in parallel.
+    const stored: StoredCrop[] = [];
+    for (const [index, region] of analysis.regions.entries()) {
+      try {
+        stored.push(await cropRegion(uploadId, upload.userId, page, region, index));
+      } catch (error) {
+        console.error(`[Processing] Cropping region ${index + 1} of upload ${uploadId} failed:`, error);
+        incrementImagesProcessed(uploadId);
+      }
     }
+
+    const regionLimiter = createLimiter(ENV.maxConcurrentRegions);
+    const outcomes = await Promise.all(
+      stored.map((item) => regionLimiter(() => describeCrop(uploadId, page, analysis.pageText, item)))
+    );
+    const results = analysis.regions;
+    const described = outcomes.filter(Boolean).length;
+    const failed = results.length - described;
 
     if (results.length > 0 && described === 0) {
       throw new Error("None of the detected images could be processed");
