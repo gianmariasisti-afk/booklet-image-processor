@@ -1,183 +1,318 @@
 import sharp from "sharp";
-import { invokeLLM } from "./_core/llm";
+import { z } from "zod";
+import { zodOutputFormat } from "@anthropic-ai/sdk/helpers/zod";
+import { assertCompleted, getAnthropic, totalTokens } from "./_core/llm";
+import { ENV } from "./_core/env";
 
+export const REGION_TYPES = [
+  "photo",
+  "illustration",
+  "diagram",
+  "chart",
+  "map",
+  "table",
+  "logo",
+  "other",
+] as const;
+export type RegionType = (typeof REGION_TYPES)[number];
+
+/** A detected region, as fractions (0-1) of the page width and height. */
 export interface DetectedRegion {
   x: number;
   y: number;
   width: number;
   height: number;
-  type: string;
+  type: RegionType;
+  caption: string;
   confidence: number;
 }
 
-function bufferToBase64DataUrl(buffer: Buffer, mimeType = "image/jpeg"): string {
-  return `data:${mimeType};base64,${buffer.toString("base64")}`;
+export interface PreparedImage {
+  /** EXIF-rotated original, used for full-resolution crops. */
+  original: Buffer;
+  originalWidth: number;
+  originalHeight: number;
+  /** JPEG sized so the model processes it without resizing, so its pixel coordinates map 1:1. */
+  analysis: Buffer;
+  analysisWidth: number;
+  analysisHeight: number;
 }
 
-export async function detectImageRegions(imageBuffer: Buffer): Promise<DetectedRegion[]> {
-  try {
-    const base64Url = bufferToBase64DataUrl(imageBuffer, "image/jpeg");
+// Standard vision tier limits. Images within them are not resized by any current model,
+// so pixel coordinates returned by the model refer to exactly the image we sent.
+const VISION_MAX_EDGE = 1568;
+const VISION_MAX_TOKENS = 1568;
+const PATCH = 28;
 
-    const response = await invokeLLM({
-      messages: [
-        {
-          role: "system",
-          content: `You are an expert at analyzing scanned booklet pages and identifying visual content regions.
-Detect all images, figures, photos, diagrams, and illustrations on the page.
-For each detected region, provide normalized coordinates (0-1 scale where 0,0 is top-left and 1,1 is bottom-right).
-Return a JSON array ONLY (no other text):
-[{"x":0.1,"y":0.2,"width":0.3,"height":0.4,"type":"figure","confidence":0.95}]`,
-        },
-        {
-          role: "user",
-          content: [
-            { type: "text", text: "Analyze this scanned page and detect all image regions. Return only the JSON array." },
-            { type: "image_url", image_url: { url: base64Url } },
-          ],
-        },
-      ],
-      response_format: {
-        type: "json_schema",
-        json_schema: {
-          name: "detected_regions",
-          strict: true,
-          schema: {
-            type: "object",
-            properties: {
-              regions: {
-                type: "array",
-                items: {
-                  type: "object",
-                  properties: {
-                    x: { type: "number" },
-                    y: { type: "number" },
-                    width: { type: "number" },
-                    height: { type: "number" },
-                    type: { type: "string" },
-                    confidence: { type: "number" },
-                  },
-                  required: ["x", "y", "width", "height", "type", "confidence"],
-                  additionalProperties: false,
-                },
-              },
-            },
-            required: ["regions"],
-            additionalProperties: false,
-          },
-        },
-      },
-    });
+/** Rounds half to even, matching how the API sizes images. */
+function roundHalfEven(value: number): number {
+  const floor = Math.floor(value);
+  const diff = value - floor;
+  if (diff > 0.5) return floor + 1;
+  if (diff < 0.5) return floor;
+  return floor % 2 === 0 ? floor : floor + 1;
+}
 
-    const content = response.choices[0]?.message?.content;
-    if (!content) return [];
+/** The largest aspect-preserving size that fits the vision limits without server-side resizing. */
+export function fitForVision(
+  width: number,
+  height: number,
+  maxEdge = VISION_MAX_EDGE,
+  maxTokens = VISION_MAX_TOKENS
+): { width: number; height: number } {
+  const fits = (w: number, h: number) =>
+    Math.ceil(w / PATCH) * PATCH <= maxEdge &&
+    Math.ceil(h / PATCH) * PATCH <= maxEdge &&
+    Math.ceil(w / PATCH) * Math.ceil(h / PATCH) <= maxTokens;
 
-    const contentStr = typeof content === "string" ? content : JSON.stringify(content);
-
-    // Try parsing as object with regions key first (tool_use response)
-    try {
-      const parsed = JSON.parse(contentStr);
-      if (parsed && Array.isArray(parsed.regions)) return parsed.regions;
-      if (Array.isArray(parsed)) return parsed;
-    } catch {
-      // fall through to regex
-    }
-
-    const jsonMatch = contentStr.match(/\[[\s\S]*\]/);
-    if (!jsonMatch) return [];
-
-    const regions = JSON.parse(jsonMatch[0]);
-    return Array.isArray(regions) ? regions : [];
-  } catch (error) {
-    console.error("[Image Processing] Error detecting regions:", error instanceof Error ? error.message : error);
-    return [];
+  if (fits(width, height)) return { width, height };
+  if (height > width) {
+    const swapped = fitForVision(height, width, maxEdge, maxTokens);
+    return { width: swapped.height, height: swapped.width };
   }
+  const aspect = width / height;
+  let lo = 1;
+  let hi = width;
+  while (lo + 1 < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (fits(mid, Math.max(roundHalfEven(mid / aspect), 1))) lo = mid;
+    else hi = mid;
+  }
+  return { width: lo, height: Math.max(roundHalfEven(lo / aspect), 1) };
 }
+
+/** Validates the upload is a real image and builds the copies the pipeline needs. */
+export async function prepareImage(input: Buffer): Promise<PreparedImage> {
+  let original: Buffer;
+  let info: sharp.OutputInfo;
+  try {
+    // rotate() with no argument applies the EXIF orientation, so crops match what users see.
+    ({ data: original, info } = await sharp(input, { limitInputPixels: 200_000_000 })
+      .rotate()
+      .toBuffer({ resolveWithObject: true }));
+  } catch {
+    throw new Error("The file is not a readable JPG, PNG or WebP image");
+  }
+
+  const size = fitForVision(info.width, info.height);
+  const analysis = await sharp(original)
+    .resize(size.width, size.height, { fit: "fill" })
+    .flatten({ background: "#ffffff" })
+    .jpeg({ quality: 85 })
+    .toBuffer();
+
+  return {
+    original,
+    originalWidth: info.width,
+    originalHeight: info.height,
+    analysis,
+    analysisWidth: size.width,
+    analysisHeight: size.height,
+  };
+}
+
+const RawRegionSchema = z.object({
+  left: z.number().describe("Left edge in pixels"),
+  top: z.number().describe("Top edge in pixels"),
+  right: z.number().describe("Right edge in pixels"),
+  bottom: z.number().describe("Bottom edge in pixels"),
+  type: z.enum(REGION_TYPES),
+  caption: z
+    .string()
+    .describe("Caption, title or label printed next to the visual, verbatim; empty string if none"),
+  confidence: z.number().describe("Confidence that this is a distinct visual element, 0 to 1"),
+});
+type RawRegion = z.infer<typeof RawRegionSchema>;
+
+const PageAnalysisSchema = z.object({
+  pageText: z.string().describe("All readable text on the page, in reading order"),
+  regions: z.array(RawRegionSchema),
+});
+
+const MIN_REGION_FRACTION = 0.02; // ignore boxes thinner than 2% of the page
+const MIN_CONFIDENCE = 0.3;
+
+/**
+ * Converts pixel boxes from the model into clamped page fractions: drops degenerate or
+ * low-confidence boxes, sorts in reading order and applies the per-page cap.
+ */
+export function normalizeRegions(
+  raw: RawRegion[],
+  imageWidth: number,
+  imageHeight: number,
+  maxRegions = ENV.maxRegionsPerPage
+): DetectedRegion[] {
+  const clamp = (v: number, max: number) => Math.min(Math.max(v, 0), max);
+  const regions: DetectedRegion[] = [];
+
+  for (const r of raw) {
+    if (![r.left, r.top, r.right, r.bottom, r.confidence].every(Number.isFinite)) continue;
+    const left = clamp(Math.min(r.left, r.right), imageWidth);
+    const right = clamp(Math.max(r.left, r.right), imageWidth);
+    const top = clamp(Math.min(r.top, r.bottom), imageHeight);
+    const bottom = clamp(Math.max(r.top, r.bottom), imageHeight);
+
+    const region: DetectedRegion = {
+      x: left / imageWidth,
+      y: top / imageHeight,
+      width: (right - left) / imageWidth,
+      height: (bottom - top) / imageHeight,
+      type: r.type,
+      caption: r.caption.trim(),
+      confidence: clamp(r.confidence, 1),
+    };
+    if (region.width < MIN_REGION_FRACTION || region.height < MIN_REGION_FRACTION) continue;
+    if (region.confidence < MIN_CONFIDENCE) continue;
+    regions.push(region);
+  }
+
+  // Reading order: top to bottom, then left to right for boxes on roughly the same row.
+  regions.sort((a, b) => (Math.abs(a.y - b.y) > 0.03 ? a.y - b.y : a.x - b.x));
+  return regions.slice(0, maxRegions);
+}
+
+const ANALYSIS_PROMPT = `You are digitising a scanned booklet page for an archive.
+
+1. Transcribe all readable text on the page in reading order.
+2. Find every distinct visual element: photographs, illustrations, diagrams, charts, maps, tables and logos. Ignore plain body text, page numbers, decorative rules and background textures. Treat a figure and its sub-panels as one element unless the panels have separate captions.
+
+For each element give a tight bounding box in absolute pixel coordinates of this image (origin at the top-left; the image is {W}x{H} pixels). Include the whole visual but not its caption. Copy the caption or label printed next to it, if any.`;
+
+export interface PageAnalysis {
+  pageText: string;
+  regions: DetectedRegion[];
+  tokens: number;
+}
+
+/** One vision call that returns the page text and the visual regions on it. */
+export async function analyzePage(image: PreparedImage): Promise<PageAnalysis> {
+  const response = await getAnthropic().messages.parse({
+    model: ENV.anthropicModel,
+    max_tokens: 16000,
+    messages: [
+      {
+        role: "user",
+        content: [
+          {
+            type: "image",
+            source: { type: "base64", media_type: "image/jpeg", data: image.analysis.toString("base64") },
+          },
+          {
+            type: "text",
+            text: ANALYSIS_PROMPT.replace("{W}", String(image.analysisWidth)).replace(
+              "{H}",
+              String(image.analysisHeight)
+            ),
+          },
+        ],
+      },
+    ],
+    output_config: { format: zodOutputFormat(PageAnalysisSchema) },
+  });
+
+  assertCompleted(response, "analyse the page");
+  const parsed = response.parsed_output;
+  if (!parsed) throw new Error("Page analysis returned no structured result");
+
+  return {
+    pageText: parsed.pageText.trim(),
+    regions: normalizeRegions(parsed.regions, image.analysisWidth, image.analysisHeight),
+    tokens: totalTokens(response.usage),
+  };
+}
+
+/** Padding added around each crop, as a fraction of the region size, to avoid clipping edges. */
+const CROP_PADDING = 0.03;
 
 export async function cropImageRegion(
-  imageBuffer: Buffer,
-  region: DetectedRegion
+  original: Buffer,
+  originalWidth: number,
+  originalHeight: number,
+  region: Pick<DetectedRegion, "x" | "y" | "width" | "height">
 ): Promise<Buffer> {
-  const metadata = await sharp(imageBuffer).metadata();
-  if (!metadata.width || !metadata.height) {
-    throw new Error("Could not determine image dimensions");
-  }
+  const padX = region.width * CROP_PADDING;
+  const padY = region.height * CROP_PADDING;
+  const left = Math.max(0, Math.floor((region.x - padX) * originalWidth));
+  const top = Math.max(0, Math.floor((region.y - padY) * originalHeight));
+  const right = Math.min(originalWidth, Math.ceil((region.x + region.width + padX) * originalWidth));
+  const bottom = Math.min(originalHeight, Math.ceil((region.y + region.height + padY) * originalHeight));
 
-  const x = Math.max(0, Math.round(region.x * metadata.width));
-  const y = Math.max(0, Math.round(region.y * metadata.height));
-  const width = Math.min(Math.round(region.width * metadata.width), metadata.width - x);
-  const height = Math.min(Math.round(region.height * metadata.height), metadata.height - y);
-
-  if (width <= 0 || height <= 0) {
+  if (right - left < 1 || bottom - top < 1) {
     throw new Error("Invalid crop dimensions");
   }
 
-  return sharp(imageBuffer).extract({ left: x, top: y, width, height }).jpeg().toBuffer();
+  return sharp(original)
+    .extract({ left, top, width: right - left, height: bottom - top })
+    .flatten({ background: "#ffffff" })
+    .jpeg({ quality: 92 })
+    .toBuffer();
 }
 
-export async function generateImageDescription(
-  croppedImageBuffer: Buffer,
-  pageImageBuffer?: Buffer,
-  pageText?: string
-): Promise<{ description: string; contextSummary?: string }> {
-  const croppedBase64 = bufferToBase64DataUrl(croppedImageBuffer, "image/jpeg");
+const DESCRIBE_SYSTEM = `You write archival descriptions of visual elements cropped from scanned booklet pages. Be specific about subjects, people, objects, setting, any visible text or numbers, colours and composition, and explain what the element shows in the context of the page. Write two to four short paragraphs of plain prose: no headings, lists or markdown. Do not speculate about identities that the page does not state.`;
 
-  const userContent: any[] = [
-    {
-      type: "text",
-      text: pageText
-        ? `This image appears on a page with the following context:\n\n${pageText}\n\nDescribe this cropped image in detail, considering its relationship to the surrounding content.`
-        : "Provide a detailed description of this image.",
-    },
-    { type: "image_url", image_url: { url: croppedBase64 } },
-  ];
+export interface RegionDescription {
+  description: string;
+  model: string;
+  tokens: number;
+}
 
-  if (pageImageBuffer) {
-    const pageBase64 = bufferToBase64DataUrl(pageImageBuffer, "image/jpeg");
-    userContent.push({ type: "text", text: "Here is the full page for context:" });
-    userContent.push({ type: "image_url", image_url: { url: pageBase64 } });
-  }
+/**
+ * Describes one cropped region. The page image and text come first and carry a cache
+ * breakpoint, so the calls for the other regions on the same page reuse the cached prefix.
+ */
+export async function describeRegion(
+  page: PreparedImage,
+  pageText: string,
+  crop: Buffer,
+  region: DetectedRegion
+): Promise<RegionDescription> {
+  const meta = await sharp(crop).metadata();
+  const cropSize = fitForVision(meta.width ?? 1, meta.height ?? 1);
+  const cropForModel = await sharp(crop)
+    .resize(cropSize.width, cropSize.height, { fit: "fill" })
+    .jpeg({ quality: 90 })
+    .toBuffer();
 
-  const response = await invokeLLM({
+  const details = [
+    `Element type: ${region.type}`,
+    region.caption ? `Printed caption: ${region.caption}` : "No printed caption.",
+  ].join("\n");
+
+  const response = await getAnthropic().messages.create({
+    model: ENV.anthropicModel,
+    max_tokens: 16000,
+    system: DESCRIBE_SYSTEM,
     messages: [
       {
-        role: "system",
-        content: "You are an expert at analyzing and describing visual content from scanned documents. Write clear, professional descriptions suitable for archival and retrieval. Be specific about objects, people, charts, diagrams, visible text, colors, and composition.",
+        role: "user",
+        content: [
+          { type: "text", text: "The full page:" },
+          {
+            type: "image",
+            source: { type: "base64", media_type: "image/jpeg", data: page.analysis.toString("base64") },
+          },
+          {
+            type: "text",
+            text: pageText ? `Text on the page:\n${pageText}` : "The page has no readable text.",
+            cache_control: { type: "ephemeral" },
+          },
+          { type: "text", text: "The element to describe, cropped from that page:" },
+          {
+            type: "image",
+            source: { type: "base64", media_type: "image/jpeg", data: cropForModel.toString("base64") },
+          },
+          { type: "text", text: `${details}\n\nDescribe this element.` },
+        ],
       },
-      { role: "user", content: userContent },
     ],
   });
 
-  const content = response.choices[0]?.message?.content;
-  const description = typeof content === "string" ? content : JSON.stringify(content);
-  const contextSummary = pageText ? `Context: ${pageText.substring(0, 200)}...` : undefined;
+  assertCompleted(response, "describe the image");
+  const description = response.content
+    .flatMap((block) => (block.type === "text" ? [block.text] : []))
+    .join("\n")
+    .trim();
+  if (!description) throw new Error("The model returned an empty description");
 
-  return { description, contextSummary };
-}
-
-export async function extractPageText(imageBuffer: Buffer): Promise<string> {
-  try {
-    const base64Url = bufferToBase64DataUrl(imageBuffer, "image/jpeg");
-
-    const response = await invokeLLM({
-      messages: [
-        {
-          role: "system",
-          content: "You are an OCR expert. Extract all visible text from the image. Return only the extracted text, preserving layout where possible.",
-        },
-        {
-          role: "user",
-          content: [
-            { type: "text", text: "Extract all text from this image." },
-            { type: "image_url", image_url: { url: base64Url } },
-          ],
-        },
-      ],
-    });
-
-    const content = response.choices[0]?.message?.content;
-    return typeof content === "string" ? content : "";
-  } catch (error) {
-    console.error("[Image Processing] Error extracting text:", error);
-    return "";
-  }
+  return { description, model: response.model, tokens: totalTokens(response.usage) };
 }

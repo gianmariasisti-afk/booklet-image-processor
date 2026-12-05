@@ -4,11 +4,11 @@ AI-powered tool that extracts, crops, and describes images from scanned booklet 
 
 ## What it does
 
-1. **Upload** a scanned booklet page (JPG, PNG, WebP)
-2. **Detect** all images, figures, diagrams, and illustrations using Claude AI vision
-3. **Crop** each detected region automatically
-4. **Describe** each cropped image with AI-generated context-aware descriptions
-5. **Browse** results in a gallery and download individual images
+1. **Upload** one or more scanned booklet pages (JPG, PNG, WebP, up to 20 MB each)
+2. **Read and detect**: one Claude vision call transcribes the page text and returns a bounding box, type and printed caption for every photo, illustration, diagram, chart, map, table and logo
+3. **Crop** each region from the full-resolution original (EXIF orientation applied, small padding)
+4. **Describe** each crop with the page image, page text and caption as context
+5. **Browse** results with the regions outlined on the page, copy or export descriptions, retry failed pages and delete uploads
 
 ## Tech stack
 
@@ -16,7 +16,7 @@ AI-powered tool that extracts, crops, and describes images from scanned booklet 
 |-------|-----------|
 | Frontend | React 19 + TypeScript + Vite + Tailwind CSS + Radix UI |
 | API | Express + tRPC (end-to-end type safety) |
-| AI | Anthropic Claude (claude-haiku-4-5) for vision & descriptions |
+| AI | Anthropic Claude (`claude-haiku-5-5` by default, set `ANTHROPIC_MODEL` to change) |
 | Database | SQLite via Drizzle ORM |
 | Storage | Local filesystem (`./uploads/`) |
 | Image processing | Sharp |
@@ -56,7 +56,14 @@ JWT_SECRET=change-this-in-production
 pnpm dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) — click **Sign In** to auto-login (dev mode).
+Open [http://localhost:3000](http://localhost:3000) and click **Sign In**. Sign-in uses one shared local account, so treat the app as single-user.
+
+### Test
+
+```bash
+pnpm check   # type-check
+pnpm test    # unit and integration tests; the Claude API is mocked, no key needed
+```
 
 ### Build for production
 
@@ -64,6 +71,15 @@ Open [http://localhost:3000](http://localhost:3000) — click **Sign In** to aut
 pnpm build
 pnpm start
 ```
+
+In production the server refuses to start without `ANTHROPIC_API_KEY` and a `JWT_SECRET` of 32+ characters, and the shared sign-in is off unless `ALLOW_DEV_LOGIN=true`. `GET /api/health` returns `{"ok":true}` for load balancers. Keep `data/` and `uploads/` on persistent storage.
+
+## How processing works
+
+- Jobs run in-process with bounded concurrency. Uploads left pending or processing when the server stopped are resumed on the next start.
+- The page is resized to fit the model's vision limits before analysis, so the pixel boxes Claude returns map exactly onto the image; crops are then cut from the full-resolution original.
+- Region descriptions put the page first with a prompt-cache breakpoint, so the second and later descriptions on a page reuse the cached page instead of paying for it again.
+- Images are served only to their owner through `/uploads/...`.
 
 ## Project structure
 
@@ -74,9 +90,10 @@ pnpm start
 │       └── _core/   # tRPC client, auth hook
 ├── server/          # Express backend
 │   ├── _core/       # tRPC router, auth SDK, env, LLM client
-│   ├── db.ts        # SQLite queries via Drizzle
-│   ├── storage.ts   # Local file storage
-│   ├── imageProcessing.ts  # Claude vision + Sharp cropping
+│   ├── db.ts        # SQLite schema migration and queries via Drizzle
+│   ├── storage.ts   # Local file storage (per-user folders)
+│   ├── imageProcessing.ts  # Claude vision calls + Sharp cropping
+│   ├── pipeline.ts         # Job queue and per-upload processing
 │   └── processingRouter.ts # tRPC API routes
 ├── drizzle/         # Database schema
 └── shared/          # Shared types/constants
@@ -87,6 +104,11 @@ pnpm start
 | Variable | Required | Description |
 |----------|----------|-------------|
 | `ANTHROPIC_API_KEY` | ✅ | Your Anthropic API key |
-| `JWT_SECRET` | ✅ | Secret for signing session cookies |
+| `JWT_SECRET` | ✅ | Secret for signing session cookies (32+ characters in production) |
 | `DATABASE_URL` | — | Path to SQLite file (default: `./data/app.db`) |
 | `UPLOADS_DIR` | — | Directory for uploaded files (default: `./uploads`) |
+| `ANTHROPIC_MODEL` | — | Claude model (default: `claude-haiku-5-5`) |
+| `PORT` | — | HTTP port (default: `3000`) |
+| `ALLOW_DEV_LOGIN` | — | Enable the shared sign-in (default: on in development, off in production) |
+| `MAX_CONCURRENT_UPLOADS` / `MAX_CONCURRENT_REGIONS` | — | Processing concurrency (defaults: 2 / 3) |
+| `MAX_REGIONS_PER_PAGE` | — | Cap on regions processed per page (default: 24) |

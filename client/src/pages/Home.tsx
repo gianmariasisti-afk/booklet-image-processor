@@ -2,33 +2,14 @@ import { useAuth } from "@/_core/hooks/useAuth";
 import { Button } from "@/components/ui/button";
 import { useLocation } from "wouter";
 import { getLoginUrl } from "@/const";
+import { AppShell } from "@/components/AppShell";
 
 export default function Home() {
   const { isAuthenticated } = useAuth();
   const [, setLocation] = useLocation();
 
   return (
-    <div className="min-h-screen bg-white">
-      <div className="border-b border-black">
-        <div className="container py-6 flex items-center justify-between">
-          <h1 className="text-2xl font-bold text-black">Booklet Processor</h1>
-          {isAuthenticated ? (
-            <Button
-              onClick={() => setLocation("/upload")}
-              className="bg-black text-white border border-black hover:bg-gray-900 px-6 py-2 font-bold"
-            >
-              Upload
-            </Button>
-          ) : (
-            <a href={getLoginUrl()}>
-              <Button className="bg-black text-white border border-black hover:bg-gray-900 px-6 py-2 font-bold">
-                Sign In
-              </Button>
-            </a>
-          )}
-        </div>
-      </div>
-
+    <AppShell>
       <div className="container py-24">
         <div className="grid grid-cols-12 gap-16 items-center">
           <div className="col-span-12 lg:col-span-6">
@@ -141,9 +122,9 @@ export default function Home() {
 
       <div className="border-t border-black">
         <div className="container py-8">
-          <p className="text-sm text-gray-600 text-center">Booklet Image Processor - Powered by AI Vision</p>
+          <p className="text-sm text-gray-600 text-center">Booklet Image Processor · Powered by Claude</p>
         </div>
       </div>
-    </div>
+    </AppShell>
   );
 }

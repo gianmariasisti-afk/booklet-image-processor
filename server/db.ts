@@ -1,37 +1,51 @@
-import { eq, desc, asc } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, or, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/better-sqlite3";
 import Database from "better-sqlite3";
-import { InsertUser, users, uploads, croppedImages, descriptions } from "../drizzle/schema";
-import { ENV } from './_core/env';
-import path from "node:path";
 import fs from "node:fs";
+import path from "node:path";
+import {
+  croppedImages,
+  descriptions,
+  uploads,
+  users,
+  type InsertUser,
+  type ProcessingStatus,
+  type Upload,
+} from "../drizzle/schema";
+import { ENV } from "./_core/env";
 
-let _db: ReturnType<typeof drizzle> | null = null;
+type Db = ReturnType<typeof drizzle>;
 
-function ensureDbDir(dbPath: string) {
-  const dir = path.dirname(path.resolve(dbPath));
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
-}
+let _sqlite: Database.Database | null = null;
+let _db: Db | null = null;
 
-export function getDb() {
+export function getDb(): Db {
   if (!_db) {
     const dbPath = ENV.databaseUrl;
-    ensureDbDir(dbPath);
-    const sqlite = new Database(dbPath);
-    sqlite.pragma("journal_mode = WAL");
-    sqlite.pragma("foreign_keys = ON");
-    _db = drizzle(sqlite);
-    ensureSchema(_db);
+    if (dbPath !== ":memory:") {
+      fs.mkdirSync(path.dirname(path.resolve(dbPath)), { recursive: true });
+    }
+    _sqlite = new Database(dbPath);
+    _sqlite.pragma("journal_mode = WAL");
+    _sqlite.pragma("busy_timeout = 5000");
+    _sqlite.pragma("foreign_keys = ON");
+    ensureSchema(_sqlite);
+    _db = drizzle(_sqlite);
   }
   return _db;
 }
 
-function ensureSchema(db: ReturnType<typeof drizzle>) {
-  const sqlite = (db as any).session?.client as Database.Database | undefined;
-  if (!sqlite) return;
+export function closeDb() {
+  _sqlite?.close();
+  _sqlite = null;
+  _db = null;
+}
 
+/**
+ * Creates missing tables, columns and indexes. Idempotent, so it upgrades databases
+ * created by earlier versions in place. Mirror any change here in drizzle/schema.ts.
+ */
+function ensureSchema(sqlite: Database.Database) {
   sqlite.exec(`
     CREATE TABLE IF NOT EXISTS users (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -77,136 +91,244 @@ function ensureSchema(db: ReturnType<typeof drizzle>) {
       uploadId INTEGER NOT NULL,
       description TEXT NOT NULL,
       contextSummary TEXT,
-      generationModel TEXT DEFAULT 'claude-haiku-4-5',
+      generationModel TEXT,
       generationTokens INTEGER DEFAULT 0,
       createdAt INTEGER NOT NULL DEFAULT (unixepoch()),
       updatedAt INTEGER NOT NULL DEFAULT (unixepoch())
     );
   `);
+
+  const addColumn = (table: string, column: string, type: string) => {
+    const columns = sqlite.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+    if (!columns.some((c) => c.name === column)) {
+      sqlite.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+    }
+  };
+  addColumn("uploads", "previewImageUrl", "TEXT");
+  addColumn("uploads", "previewImageKey", "TEXT");
+  addColumn("uploads", "pageText", "TEXT");
+
+  sqlite.exec(`
+    CREATE INDEX IF NOT EXISTS uploads_user_created_idx ON uploads (userId, createdAt);
+    CREATE INDEX IF NOT EXISTS cropped_images_upload_idx ON cropped_images (uploadId);
+    CREATE INDEX IF NOT EXISTS descriptions_cropped_image_idx ON descriptions (croppedImageId);
+    CREATE INDEX IF NOT EXISTS descriptions_upload_idx ON descriptions (uploadId);
+  `);
 }
 
-export async function upsertUser(user: InsertUser): Promise<void> {
-  if (!user.openId) throw new Error("User openId is required");
-  const db = getDb();
+// --- users -----------------------------------------------------------------
 
-  const existing = await getUserByOpenId(user.openId);
-  if (existing) {
-    const updateData: any = { updatedAt: new Date(), lastSignedIn: user.lastSignedIn ?? new Date() };
-    if (user.name !== undefined) updateData.name = user.name;
-    if (user.email !== undefined) updateData.email = user.email;
-    if (user.loginMethod !== undefined) updateData.loginMethod = user.loginMethod;
-    if (user.role !== undefined) updateData.role = user.role;
-    db.update(users).set(updateData).where(eq(users.openId, user.openId)).run();
-  } else {
-    db.insert(users).values({
+export function upsertUser(user: InsertUser): void {
+  if (!user.openId) throw new Error("User openId is required");
+  const now = new Date();
+  getDb()
+    .insert(users)
+    .values({
       openId: user.openId,
       name: user.name ?? null,
       email: user.email ?? null,
       loginMethod: user.loginMethod ?? null,
       role: user.role ?? "user",
-      lastSignedIn: user.lastSignedIn ?? new Date(),
-    }).run();
-  }
+      lastSignedIn: user.lastSignedIn ?? now,
+    })
+    .onConflictDoUpdate({
+      target: users.openId,
+      set: {
+        updatedAt: now,
+        lastSignedIn: user.lastSignedIn ?? now,
+        ...(user.name !== undefined && { name: user.name }),
+        ...(user.email !== undefined && { email: user.email }),
+        ...(user.loginMethod !== undefined && { loginMethod: user.loginMethod }),
+        ...(user.role !== undefined && { role: user.role }),
+      },
+    })
+    .run();
 }
 
-export async function getUserByOpenId(openId: string) {
-  const db = getDb();
-  const result = db.select().from(users).where(eq(users.openId, openId)).limit(1).all();
-  return result.length > 0 ? result[0] : undefined;
+export function getUserByOpenId(openId: string) {
+  return getDb().select().from(users).where(eq(users.openId, openId)).get();
 }
 
-export async function getUserById(userId: number) {
-  const db = getDb();
-  const result = db.select().from(users).where(eq(users.id, userId)).limit(1).all();
-  return result.length > 0 ? result[0] : undefined;
-}
+// --- uploads ---------------------------------------------------------------
 
-export async function createUpload(data: {
+export function createUpload(data: {
   userId: number;
   fileName: string;
   originalImageUrl: string;
   originalImageKey: string;
+  previewImageUrl: string;
+  previewImageKey: string;
   mimeType: string;
   fileSize: number;
-}) {
-  const db = getDb();
-  const result = db.insert(uploads).values(data).run();
-  return { insertId: result.lastInsertRowid };
+}): number {
+  const result = getDb().insert(uploads).values(data).run();
+  return Number(result.lastInsertRowid);
 }
 
-export async function getUploadById(uploadId: number) {
-  const db = getDb();
-  const result = db.select().from(uploads).where(eq(uploads.id, uploadId)).limit(1).all();
-  return result[0] || null;
+export function getUploadById(uploadId: number): Upload | undefined {
+  return getDb().select().from(uploads).where(eq(uploads.id, uploadId)).get();
 }
 
-export async function getUserUploads(userId: number) {
-  const db = getDb();
-  return db.select().from(uploads).where(eq(uploads.userId, userId)).orderBy(desc(uploads.createdAt)).all();
+export function getUserUploads(userId: number) {
+  return getDb()
+    .select({
+      id: uploads.id,
+      fileName: uploads.fileName,
+      previewImageUrl: uploads.previewImageUrl,
+      originalImageUrl: uploads.originalImageUrl,
+      processingStatus: uploads.processingStatus,
+      totalImagesDetected: uploads.totalImagesDetected,
+      totalImagesProcessed: uploads.totalImagesProcessed,
+      errorMessage: uploads.errorMessage,
+      createdAt: uploads.createdAt,
+    })
+    .from(uploads)
+    .where(eq(uploads.userId, userId))
+    .orderBy(desc(uploads.createdAt), desc(uploads.id))
+    .all();
 }
 
-export async function updateUploadStatus(
+export function getUploadIdsByStatus(statuses: ProcessingStatus[]): number[] {
+  return getDb()
+    .select({ id: uploads.id })
+    .from(uploads)
+    .where(inArray(uploads.processingStatus, statuses))
+    .orderBy(asc(uploads.id))
+    .all()
+    .map((row) => row.id);
+}
+
+export function updateUpload(
   uploadId: number,
-  status: "pending" | "processing" | "completed" | "failed",
-  updates?: { totalImagesDetected?: number; totalImagesProcessed?: number; errorMessage?: string | null }
+  updates: Partial<
+    Pick<
+      Upload,
+      "processingStatus" | "totalImagesDetected" | "totalImagesProcessed" | "errorMessage" | "pageText"
+    >
+  >
 ) {
-  const db = getDb();
-  const updateData: any = { processingStatus: status, updatedAt: new Date() };
-  if (updates?.totalImagesDetected !== undefined) updateData.totalImagesDetected = updates.totalImagesDetected;
-  if (updates?.totalImagesProcessed !== undefined) updateData.totalImagesProcessed = updates.totalImagesProcessed;
-  if (updates?.errorMessage !== undefined) updateData.errorMessage = updates.errorMessage;
-  return db.update(uploads).set(updateData).where(eq(uploads.id, uploadId)).run();
+  getDb()
+    .update(uploads)
+    .set({ ...updates, updatedAt: new Date() })
+    .where(eq(uploads.id, uploadId))
+    .run();
 }
 
-export async function createCroppedImage(data: {
+export function incrementImagesProcessed(uploadId: number) {
+  getDb()
+    .update(uploads)
+    .set({
+      totalImagesProcessed: sql`coalesce(${uploads.totalImagesProcessed}, 0) + 1`,
+      updatedAt: new Date(),
+    })
+    .where(eq(uploads.id, uploadId))
+    .run();
+}
+
+// --- crops and descriptions --------------------------------------------------
+
+export function createCroppedImage(data: {
   uploadId: number;
   croppedImageUrl: string;
   croppedImageKey: string;
   detectionConfidence: string;
-  regionCoordinates: any;
+  regionCoordinates: { x: number; y: number; width: number; height: number };
   imageType: string;
-}) {
-  const db = getDb();
-  const result = db.insert(croppedImages).values({
-    ...data,
-    regionCoordinates: typeof data.regionCoordinates === "string" ? data.regionCoordinates : JSON.stringify(data.regionCoordinates),
-  }).run();
-  return { insertId: result.lastInsertRowid };
+}): number {
+  const result = getDb()
+    .insert(croppedImages)
+    .values({ ...data, processingStatus: "cropped" })
+    .run();
+  return Number(result.lastInsertRowid);
 }
 
-export async function getCroppedImagesByUploadId(uploadId: number) {
-  const db = getDb();
-  return db.select().from(croppedImages).where(eq(croppedImages.uploadId, uploadId)).orderBy(asc(croppedImages.id)).all();
-}
-
-export async function updateCroppedImageStatus(
+export function updateCroppedImageStatus(
   croppedImageId: number,
   status: "detected" | "cropped" | "described" | "failed"
 ) {
-  const db = getDb();
-  return db.update(croppedImages).set({ processingStatus: status, updatedAt: new Date() }).where(eq(croppedImages.id, croppedImageId)).run();
+  getDb()
+    .update(croppedImages)
+    .set({ processingStatus: status, updatedAt: new Date() })
+    .where(eq(croppedImages.id, croppedImageId))
+    .run();
 }
 
-export async function createDescription(data: {
+export function createDescription(data: {
   croppedImageId: number;
   uploadId: number;
   description: string;
-  contextSummary?: string;
+  contextSummary?: string | null;
   generationModel?: string;
   generationTokens?: number;
-}) {
-  const db = getDb();
-  const result = db.insert(descriptions).values(data).run();
-  return { insertId: result.lastInsertRowid };
+}): number {
+  const result = getDb().insert(descriptions).values(data).run();
+  return Number(result.lastInsertRowid);
 }
 
-export async function getDescriptionByCroppedImageId(croppedImageId: number) {
-  const db = getDb();
-  const result = db.select().from(descriptions).where(eq(descriptions.croppedImageId, croppedImageId)).limit(1).all();
-  return result[0] || null;
+/** Crops of an upload with their description, in one query. */
+export function getCroppedImagesWithDescriptions(uploadId: number) {
+  const rows = getDb()
+    .select({ image: croppedImages, description: descriptions })
+    .from(croppedImages)
+    .leftJoin(descriptions, eq(descriptions.croppedImageId, croppedImages.id))
+    .where(eq(croppedImages.uploadId, uploadId))
+    .orderBy(asc(croppedImages.id), asc(descriptions.id))
+    .all();
+
+  // Keep the first description per crop (older data could hold more than one).
+  const byId = new Map<number, (typeof rows)[number]["image"] & { description: (typeof rows)[number]["description"] }>();
+  for (const row of rows) {
+    if (!byId.has(row.image.id)) byId.set(row.image.id, { ...row.image, description: row.description });
+  }
+  return Array.from(byId.values());
 }
 
-export async function getDescriptionsByUploadId(uploadId: number) {
+/** Removes an upload's crops and descriptions; returns the storage keys of the removed crops. */
+export function deleteUploadResults(uploadId: number): string[] {
   const db = getDb();
-  return db.select().from(descriptions).where(eq(descriptions.uploadId, uploadId)).orderBy(asc(descriptions.createdAt)).all();
+  return db.transaction((tx) => {
+    const keys = tx
+      .select({ key: croppedImages.croppedImageKey })
+      .from(croppedImages)
+      .where(eq(croppedImages.uploadId, uploadId))
+      .all()
+      .map((r) => r.key);
+    tx.delete(descriptions).where(eq(descriptions.uploadId, uploadId)).run();
+    tx.delete(croppedImages).where(eq(croppedImages.uploadId, uploadId)).run();
+    return keys;
+  });
+}
+
+/** Removes an upload and everything derived from it; returns every storage key to delete. */
+export function deleteUpload(uploadId: number): string[] {
+  const upload = getUploadById(uploadId);
+  if (!upload) return [];
+  const cropKeys = deleteUploadResults(uploadId);
+  getDb().delete(uploads).where(eq(uploads.id, uploadId)).run();
+  return [upload.originalImageKey, upload.previewImageKey, ...cropKeys].filter(
+    (k): k is string => Boolean(k)
+  );
+}
+
+/** Whether a stored file URL belongs to one of the user's uploads (for files saved before per-user folders). */
+export function isFileUrlOwnedBy(userId: number, url: string): boolean {
+  const viaUpload = getDb()
+    .select({ id: uploads.id })
+    .from(uploads)
+    .where(
+      and(
+        eq(uploads.userId, userId),
+        or(eq(uploads.originalImageUrl, url), eq(uploads.previewImageUrl, url))
+      )
+    )
+    .get();
+  if (viaUpload) return true;
+
+  const viaCrop = getDb()
+    .select({ id: croppedImages.id })
+    .from(croppedImages)
+    .innerJoin(uploads, eq(uploads.id, croppedImages.uploadId))
+    .where(and(eq(uploads.userId, userId), eq(croppedImages.croppedImageUrl, url)))
+    .get();
+  return Boolean(viaCrop);
 }

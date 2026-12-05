@@ -62,7 +62,7 @@ class SDKServer {
 
     let user = await db.getUserByOpenId(session.openId);
     if (!user) {
-      await db.upsertUser({
+      db.upsertUser({
         openId: session.openId,
         name: session.name || null,
         lastSignedIn: new Date(),
@@ -77,7 +77,7 @@ class SDKServer {
   async getOrCreateDevUser(): Promise<User> {
     let user = await db.getUserByOpenId(DEV_USER_OPEN_ID);
     if (!user) {
-      await db.upsertUser({
+      db.upsertUser({
         openId: DEV_USER_OPEN_ID,
         name: "Dev User",
         loginMethod: "dev",
