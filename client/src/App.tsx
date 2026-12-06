@@ -9,6 +9,7 @@ import Upload from "./pages/Upload";
 import Processing from "./pages/Processing";
 import Results from "./pages/Results";
 import History from "./pages/History";
+import Login from "./pages/Login";
 
 function Router() {
   return (
@@ -18,6 +19,7 @@ function Router() {
       <Route path={"/processing/:uploadId"} component={Processing} />
       <Route path={"/results/:uploadId"} component={Results} />
       <Route path={"/history"} component={History} />
+      <Route path={"/login"} component={Login} />
       <Route path={"/404"} component={NotFound} />
       <Route component={NotFound} />
     </Switch>

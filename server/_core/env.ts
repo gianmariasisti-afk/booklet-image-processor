@@ -25,6 +25,7 @@ function loadEnvFile() {
 
 loadEnvFile();
 
+export const MIN_PASSWORD_LENGTH = 12;
 const DEFAULT_SECRET = "dev-secret-change-in-production";
 const isProduction = process.env.NODE_ENV === "production";
 
@@ -44,12 +45,12 @@ export const ENV = {
   uploadsDir: process.env.UPLOADS_DIR || "./uploads",
   port: intFromEnv("PORT", 3000),
   /**
-   * The only sign-in method is a shared local "dev" account. It is on by default in
-   * development and must be switched on explicitly in production.
+   * Password for the single owner account. Required in production. When it is unset
+   * (local development only), signing in needs no password.
    */
-  allowDevLogin: process.env.ALLOW_DEV_LOGIN
-    ? process.env.ALLOW_DEV_LOGIN === "true"
-    : !isProduction,
+  appPassword: process.env.APP_PASSWORD ?? "",
+  /** Proxy hops in front of the app (Railway: 1), so client IPs and HTTPS are detected. */
+  trustProxy: intFromEnv("TRUST_PROXY", 0),
   /** Uploads processed at the same time, and regions described at the same time per upload. */
   maxConcurrentUploads: intFromEnv("MAX_CONCURRENT_UPLOADS", 2),
   maxConcurrentRegions: intFromEnv("MAX_CONCURRENT_REGIONS", 3),
@@ -64,5 +65,8 @@ export function assertProductionConfig() {
   }
   if (!ENV.anthropicApiKey) {
     throw new Error("ANTHROPIC_API_KEY must be set in production");
+  }
+  if (ENV.appPassword.length < MIN_PASSWORD_LENGTH) {
+    throw new Error(`APP_PASSWORD must be set to at least ${MIN_PASSWORD_LENGTH} characters in production`);
   }
 }

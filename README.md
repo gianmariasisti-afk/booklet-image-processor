@@ -48,6 +48,7 @@ Edit `.env`:
 ```
 ANTHROPIC_API_KEY=sk-ant-api03-your-key-here
 JWT_SECRET=change-this-in-production
+APP_PASSWORD=choose-a-long-password
 ```
 
 ### Run
@@ -56,7 +57,7 @@ JWT_SECRET=change-this-in-production
 pnpm dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) and click **Sign In**. Sign-in uses one shared local account, so treat the app as single-user.
+Open [http://localhost:3000](http://localhost:3000) and sign in with `APP_PASSWORD`. In development, leaving `APP_PASSWORD` empty lets anyone on the machine in. The app has one owner account: everyone who knows the password shares the same archive.
 
 ### Test
 
@@ -72,7 +73,11 @@ pnpm build
 pnpm start
 ```
 
-In production the server refuses to start without `ANTHROPIC_API_KEY` and a `JWT_SECRET` of 32+ characters, and the shared sign-in is off unless `ALLOW_DEV_LOGIN=true`. `GET /api/health` returns `{"ok":true}` for load balancers. Keep `data/` and `uploads/` on persistent storage.
+In production the server refuses to start without `ANTHROPIC_API_KEY`, a `JWT_SECRET` of 32+ characters and an `APP_PASSWORD` of 12+ characters. Ten wrong passwords from one IP lock that IP out for 15 minutes. Changing `APP_PASSWORD` signs out every open session. `GET /api/health` returns `{"ok":true}` for load balancers. Keep `data/` and `uploads/` on persistent storage.
+
+### Deploy online
+
+The repository ships a `Dockerfile` and `railway.json`. Step-by-step guide: [docs/DEPLOY_RAILWAY.md](docs/DEPLOY_RAILWAY.md).
 
 ## How processing works
 
@@ -105,10 +110,11 @@ In production the server refuses to start without `ANTHROPIC_API_KEY` and a `JWT
 |----------|----------|-------------|
 | `ANTHROPIC_API_KEY` | ✅ | Your Anthropic API key |
 | `JWT_SECRET` | ✅ | Secret for signing session cookies (32+ characters in production) |
+| `APP_PASSWORD` | ✅ in production | Password for the sign-in page (12+ characters) |
 | `DATABASE_URL` | — | Path to SQLite file (default: `./data/app.db`) |
 | `UPLOADS_DIR` | — | Directory for uploaded files (default: `./uploads`) |
 | `ANTHROPIC_MODEL` | — | Claude model (default: `claude-haiku-5-5`) |
 | `PORT` | — | HTTP port (default: `3000`) |
-| `ALLOW_DEV_LOGIN` | — | Enable the shared sign-in (default: on in development, off in production) |
+| `TRUST_PROXY` | — | Number of reverse proxies in front of the app, used to read the client IP for the login lockout (set `1` on Railway) |
 | `MAX_CONCURRENT_UPLOADS` / `MAX_CONCURRENT_REGIONS` | — | Processing concurrency (defaults: 2 / 3) |
 | `MAX_REGIONS_PER_PAGE` | — | Cap on regions processed per page (default: 24) |

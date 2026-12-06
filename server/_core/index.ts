@@ -5,7 +5,6 @@ import net from "net";
 import { sql } from "drizzle-orm";
 import { createExpressMiddleware } from "@trpc/server/adapters/express";
 import { MAX_UPLOAD_BYTES } from "@shared/const";
-import { registerOAuthRoutes } from "./oauth";
 import { registerStorageProxy } from "./storageProxy";
 import { appRouter } from "../routers";
 import { createContext } from "./context";
@@ -37,8 +36,8 @@ async function startServer() {
   const server = createServer(app);
 
   app.disable("x-powered-by");
-  // Behind a reverse proxy, trust X-Forwarded-* so secure cookies work.
-  app.set("trust proxy", "loopback, linklocal, uniquelocal");
+  // Behind a reverse proxy, trust X-Forwarded-* so client IPs and HTTPS are detected.
+  app.set("trust proxy", ENV.trustProxy > 0 ? ENV.trustProxy : "loopback, linklocal, uniquelocal");
   app.use((_req, res, next) => {
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Referrer-Policy", "same-origin");
@@ -60,7 +59,6 @@ async function startServer() {
   });
 
   registerStorageProxy(app);
-  registerOAuthRoutes(app);
   app.use("/api/trpc", createExpressMiddleware({ router: appRouter, createContext }));
 
   if (process.env.NODE_ENV === "development") {

@@ -80,7 +80,8 @@ export function AppShell({ children, requireAuth = false }: { children: ReactNod
                 Sign out
               </button>
             ) : (
-              !loading && (
+              !loading &&
+              !location.startsWith("/login") && (
                 <a href={getLoginUrl()}>
                   <Button className="bg-black text-white border border-black hover:bg-gray-900 px-5 py-2 font-bold">
                     Sign In

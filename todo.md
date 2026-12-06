@@ -2,8 +2,8 @@
 
 Open items, roughly in priority order.
 
-- [ ] Real sign-in. The only login today is a shared local account (`/api/auth/dev-login`),
-      so the app is single-user. Add OAuth or email magic links before exposing it to others.
+- [x] Password protection (`APP_PASSWORD`) for a single owner account.
+- [ ] Separate accounts per person (OAuth or email magic links), if more than one person needs their own archive.
 - [ ] PDF upload: rasterise each page server-side and process it as an image.
 - [ ] Group pages into booklets, with a booklet-level export (ZIP of crops plus descriptions).
 - [ ] Measure detection quality on a set of real scanned pages before changing the model or prompt.
